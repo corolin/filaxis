@@ -56,3 +56,12 @@ export function openSshEnvironment(source: NodeJS.ProcessEnv = process.env, log:
     }
     return env;
 }
+
+/** 解析本机 ssh 可执行文件路径：显式参数 > FILAXIS_SSH_BIN > "ssh"。 */
+export function resolveSshBinary(override?: string): string {
+    const raw = override?.trim() || process.env.FILAXIS_SSH_BIN?.trim() || "ssh";
+    if (/[\x00-\x1f\x7f]/.test(raw)) {
+        throw new Error(`ssh 可执行文件路径含非法控制字符: ${JSON.stringify(raw)}`);
+    }
+    return raw;
+}

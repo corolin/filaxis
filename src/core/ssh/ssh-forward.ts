@@ -17,7 +17,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { autonomousSshOpts, muxFlagsFor, renderEnterBridgeCommand, shellQuote, type EnterStep, type SshConnParams } from "./ssh-helpers.js";
-import { openSshEnvironment } from "../base/openssh-environment.js";
+import { openSshEnvironment, resolveSshBinary } from "../base/openssh-environment.js";
 import { noopLogger, type FilaxisLogger } from "../../shared/logger.js";
 
 export type DynamicForwardKind = "local" | "remote" | "dynamic";
@@ -310,9 +310,9 @@ async function defaultAllocateLocalPort(bindAddr: string): Promise<number> {
     });
 }
 
-function defaultExecSsh(argv: string[], timeoutMs: number, logger: FilaxisLogger): Promise<ExecSshResult> {
+function defaultExecSsh(argv: string[], timeoutMs: number, logger: FilaxisLogger, sshBin?: string): Promise<ExecSshResult> {
     return new Promise<ExecSshResult>((resolve, reject) => {
-        const child = spawn("ssh", argv, {
+        const child = spawn(resolveSshBinary(sshBin), argv, {
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,
             env: openSshEnvironment(process.env, logger),
@@ -412,13 +412,13 @@ export class SshForwardManager {
         };
 
         this.deps = {
-            execSsh: opts._deps?.execSsh ?? ((argv, ms) => defaultExecSsh(argv, ms, this.log)),
-            spawnSsh: opts._deps?.spawnSsh ?? ((argv) => spawn("ssh", argv, {
+            execSsh: opts._deps?.execSsh ?? ((argv, ms) => defaultExecSsh(argv, ms, this.log, this.connParams?.sshBin)),
+            spawnSsh: opts._deps?.spawnSsh ?? ((argv) => spawn(resolveSshBinary(this.connParams?.sshBin), argv, {
                 stdio: ["ignore", "pipe", "pipe"],
                 windowsHide: true,
                 env: openSshEnvironment(process.env, this.log),
             })),
-            spawnBridge: opts._deps?.spawnBridge ?? ((argv) => spawn("ssh", argv, {
+            spawnBridge: opts._deps?.spawnBridge ?? ((argv) => spawn(resolveSshBinary(this.connParams?.sshBin), argv, {
                 stdio: ["pipe", "pipe", "pipe"],
                 windowsHide: true,
                 env: openSshEnvironment(process.env, this.log),

@@ -21,6 +21,7 @@ import { assertSshTargetRoutable, BATCH_STEP_KINDS, createMiddle, type LocalMidd
 import type {
     ConnectSshBatchResult as MiddleConnectSshBatchResult,
     ConnectSshResult as MiddleConnectSshResult,
+    ConnectSshTarget as MiddleConnectSshTarget,
     StreamResult,
 } from "../../middle/types.js";
 import { isAbsolute as pathIsAbsolute, resolve as pathResolve } from "node:path";
@@ -116,6 +117,8 @@ export interface ConnectSshTarget {
     user?: string;
     key?: string;
     jump?: string;
+    pty?: boolean;
+    ssh_bin?: string;
     name?: string;
 }
 
@@ -369,7 +372,9 @@ const sshTargetSchema = {
         port: { type: "integer", minimum: 1, maximum: 65535, description: "SSH 端口" },
         user: { type: "string", description: "登录用户名" },
         key: { type: "string", description: "私钥文件路径（-i）" },
-        jump: { type: "string", description: "跳板（-J，途径机不占层）" },
+        jump: { type: "string", description: "跳板（-J，途径机不占层；支持直接传已注册或已存 SSH 层名，自动展开为该层目标与凭据）" },
+        pty: { type: "boolean", description: "是否建立交互式 PTY 握手，缺省 true；传 false 启用无 PTY 非交互 exec 直连模式（适用于登录后进入交互菜单的防火墙/路由设备）" },
+        ssh_bin: { type: "string", description: "可选：本机 ssh 可执行文件路径（也可通过环境变量 FILAXIS_SSH_BIN 全局指定）" },
         name: { ...layerNameSchema, description: "层名（省略时使用 host）" },
     },
     required: ["host"],
@@ -414,7 +419,7 @@ const enterLayerVariants = enterLayerAliases.map((key) => ({
 
 /** 批量目标逐个校验（形状、字符、端口、与实际 SSH driver 相同的可路由规则、重名）；
  *  全部合法才开始登记。返回中层 connectSshBatch 的入参。 */
-function sshBatchTargets(targets: ConnectSshBatchArgs["targets"]): ConnectSshTarget[] {
+function sshBatchTargets(targets: ConnectSshBatchArgs["targets"]): MiddleConnectSshTarget[] {
     if (!Array.isArray(targets) || !targets.length) throw new Error("connect_layer 的 targets 需为非空数组");
     const names = new Set<string>();
     return Array.from(targets, (entry, index) => {
@@ -424,12 +429,15 @@ function sshBatchTargets(targets: ConnectSshBatchArgs["targets"]): ConnectSshTar
         if (Object.keys(raw).some((key) => !Object.hasOwn(sshTargetSchema.properties, key))) {
             throw new Error(`${label} 含未知连接字段`);
         }
-        for (const field of ["host", "user", "key", "jump", "name"] as const) {
+        for (const field of ["host", "user", "key", "jump", "ssh_bin", "name"] as const) {
             const value = raw[field];
             if (field !== "host" && value === undefined) continue;
             if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) {
                 throw new Error(`${label}.${field} 需为非空字符串且不能含控制字符`);
             }
+        }
+        if (raw.pty !== undefined && typeof raw.pty !== "boolean") {
+            throw new Error(`${label}.pty 需为布尔值`);
         }
         if (!/^[^@\s]+(?:@[^@\s]+)?$/.test(raw.host) || raw.host.startsWith("-")
             || (raw.user !== undefined && (/[\s@]/.test(raw.user) || raw.host.includes("@")))) {
@@ -439,13 +447,15 @@ function sshBatchTargets(targets: ConnectSshBatchArgs["targets"]): ConnectSshTar
             throw new Error(`${label}.port 需为 1 到 65535 的整数`);
         }
         const name = raw.name ?? String(raw.host);
-        const target: ConnectSshTarget = {
+        const target: MiddleConnectSshTarget = {
             host: String(raw.host),
             name,
             ...(raw.port !== undefined ? { port: raw.port } : {}),
             ...(raw.user !== undefined ? { user: raw.user } : {}),
             ...(raw.key !== undefined ? { key: raw.key } : {}),
             ...(raw.jump !== undefined ? { jump: raw.jump } : {}),
+            ...(raw.pty !== undefined ? { pty: raw.pty } : {}),
+            ...(raw.ssh_bin !== undefined ? { sshBin: raw.ssh_bin } : {}),
         };
         // Check the same target and jump argument rules as the actual SSH driver.
         assertSshTargetRoutable(target);
@@ -510,7 +520,8 @@ export const TOOL_DEFS: AgentToolDef[] = [
                 "编排并执行多步骤文件或命令 DAG（exec/edit/read/put/get），支持按 layer 数组跨多层并行扇出。" +
                 "单步操作请使用专用工具（run_command、read_path、edit_file、transfer_file）；多步骤依赖、批量读取/修改或多层同发请使用本工具。" +
                 "无 after 依赖的步骤并行，顺序链靠 after 显式保序；默认任一步失败即停（未启动步骤标 skipped），**不做自动回滚**。" +
-                "巡检/批量只读请传 stop_on_fail:false——缺省的失败即停会让其余步骤被跳过（一台失败，其余都不看）。",
+                "巡检/批量只读请传 stop_on_fail:false——缺省的失败即停会让其余步骤被跳过（一台失败，其余都不看）。" +
+                "宿主 MCP 客户端通常有 2–3 分钟的单次调用硬超时（超限会触发 context deadline exceeded 并中断前台命令）；超过 2 分钟的长任务（如拉取大镜像、全量构建）请改用 start_session。",
             parameters: {
                 type: "object",
                 additionalProperties: false,
@@ -533,7 +544,7 @@ export const TOOL_DEFS: AgentToolDef[] = [
                                     description: "kind=exec：脚本文件路径，替代 command（二者互斥）。命令原样进文件——免 JSON 转义、同一脚本可复用；读不出或为空则整批拒绝。相对路径相对服务进程工作目录，经 Daemon 执行时建议给绝对路径",
                                 },
                                 expect_exit: { type: "array", items: { type: "number" }, description: "kind=exec：预期退出码集合（缺省 [0]）" },
-                                timeout_ms: { type: "number", description: "kind=exec：超时毫秒" },
+                                timeout_ms: { type: "number", description: "kind=exec：超时毫秒（宿主 MCP 客户端通常有 2–3 分钟硬超时，长任务请改用 start_session）" },
                                 path: { type: "string", description: "kind=edit/read：文件路径" },
                                 write_mode: { type: "string", enum: ["auto", "inplace"], description: "kind=edit/put：inplace 保留目标 inode" },
                                 hunks: {
@@ -571,13 +582,14 @@ export const TOOL_DEFS: AgentToolDef[] = [
                 "在单层执行会自行结束的一次性命令，物理分离返回 stdout、stderr 与 exit_code。" +
                 "多命令、多文件或跨多层同发请用 run_batch；持续实时流（如 tail -f）请用 observe_stream；后台常驻服务启停请用 start_session 与 stop_session；" +
                 "标准文件与目录操作请优先用 read_path、edit_file、manage_path、transfer_file。" +
-                "非零 exit_code 作为数据正常返回不报错；仅超时、中断或连接异常导致终态未知时报错。",
+                "非零 exit_code 作为数据正常返回不报错；仅超时、中断或连接异常导致终态未知时报错。" +
+                "宿主 MCP 客户端通常有 2–3 分钟的单次调用硬超时（超限会触发 context deadline exceeded 并中断前台命令）；超过 2 分钟的长任务（如拉取大镜像、全量构建）请改用 start_session。",
             parameters: {
                 type: "object",
                 additionalProperties: false,
                 properties: {
                     command: { ...layerNameSchema, description: "会自行结束的 shell 命令" },
-                    timeout_ms: { type: "number", description: "超时毫秒（缺省 120000）" },
+                    timeout_ms: { type: "number", description: "超时毫秒（缺省 120000；宿主 MCP 客户端通常有 2–3 分钟硬超时，长任务请改用 start_session）" },
                     layer: { ...layerNameSchema, description: "目标层名，省略时使用当前默认层" },
                 },
                 required: ["command"],
@@ -1093,8 +1105,18 @@ export function createAgentToolkit(stack: RuntimeStack, opts: AgentToolkitOption
             if (args.port !== undefined && (!Number.isInteger(args.port) || (args.port as number) < 1 || (args.port as number) > 65535)) {
                 throw new Error("port 需为 1 到 65535 的整数");
             }
-            const t = args as unknown as ConnectSshTarget;
-            return publicConnectSsh(await ops.connectSsh({ host: t.host, port: t.port, user: t.user, key: t.key, jump: t.jump, name: t.name }));
+            if (args.pty !== undefined && typeof args.pty !== "boolean") {
+                throw new Error("pty 需为布尔值");
+            }
+            if (args.ssh_bin !== undefined && (typeof args.ssh_bin !== "string" || !args.ssh_bin.trim() || /[\x00-\x1f\x7f]/.test(args.ssh_bin))) {
+                throw new Error("ssh_bin 需为非空字符串且不能含控制字符");
+            }
+            const t = args as unknown as ConnectSshTarget & { ssh_bin?: string };
+            return publicConnectSsh(await ops.connectSsh({
+                host: t.host, port: t.port, user: t.user, key: t.key, jump: t.jump, name: t.name,
+                ...(t.pty !== undefined ? { pty: t.pty } : {}),
+                ...(t.ssh_bin !== undefined ? { sshBin: t.ssh_bin } : {}),
+            }));
         }
         if (Object.keys(args).some((key) => key !== "targets" && args[key] !== undefined)) {
             throw new Error("connect_layer 的 targets 必须单独提供");

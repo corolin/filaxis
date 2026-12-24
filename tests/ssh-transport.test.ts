@@ -1850,4 +1850,33 @@ describe("DSH 评估 2026-11-26：ssh 报错行归属判定（classifySshFailure
         const hostkey = classifySshFailure("root@h: Host key verification failed.\n", "j");
         expect(hostkey.kind).toBe("hostkey");
     });
+
+    test("pty:false rejects pty channel without opening an interactive shell", async () => {
+        const { SshPtyDriver } = await import("../src/core/ssh/ssh-pty-driver.js");
+        const drv = new SshPtyDriver({ driver: "ssh", target: "firewall-01", config: { pty: false } });
+        await expect(drv.exec("uname -a", { channel: "pty" }))
+            .rejects.toThrow(/pty: false/);
+    });
+
+    test("resolveSshBinary respects explicit override, FILAXIS_SSH_BIN, and default ssh", async () => {
+        const { resolveSshBinary } = await import("../src/core/base/openssh-environment.js");
+        const { sshArgsFor } = await import("../src/core/ssh/ssh-helpers.js");
+        const prev = process.env.FILAXIS_SSH_BIN;
+        try {
+            delete process.env.FILAXIS_SSH_BIN;
+            expect(resolveSshBinary()).toBe("ssh");
+            process.env.FILAXIS_SSH_BIN = "/opt/openssh/bin/ssh";
+            expect(resolveSshBinary()).toBe("/opt/openssh/bin/ssh");
+            expect(resolveSshBinary("/custom/ssh")).toBe("/custom/ssh");
+            const args = sshArgsFor({
+                host: "worker-01",
+                conn: { jump: "bastion", sshBin: "/opt/my ssh/bin/ssh" },
+            });
+            expect(args.join(" ")).toContain("ProxyCommand=");
+            expect(args.join(" ")).toContain("/opt/my ssh/bin/ssh");
+        } finally {
+            if (prev === undefined) delete process.env.FILAXIS_SSH_BIN;
+            else process.env.FILAXIS_SSH_BIN = prev;
+        }
+    });
 });

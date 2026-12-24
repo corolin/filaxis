@@ -22,7 +22,7 @@ import { OutputRingBuffer, WatchRegistry, sanitizeSessionName, type SessionLine 
 import { settleRejection } from "../../shared/async-guard.js";
 import { Vt100Screen } from "./vt100-screen.js";
 import { muxFlagsFor, autonomousSshOpts, type SshConnParams } from "../ssh/ssh-helpers.js";
-import { openSshEnvironment } from "../base/openssh-environment.js";
+import { openSshEnvironment, resolveSshBinary } from "../base/openssh-environment.js";
 import type { SessionEvent } from "../base/session-types.js";
 import { noopLogger, type FilaxisLogger } from "../../shared/logger.js";
 
@@ -78,6 +78,7 @@ export class StreamSessionManager {
     private static readonly DEFAULT_IDLE_REAP_MS = 30 * 60 * 1000;
 
     private readonly sshOpts: string[];
+    private readonly sshBin?: string;
 
     constructor(destArgs: string[], opts: StreamSessionManagerOptions = {}) {
         this.destArgs = destArgs;
@@ -86,6 +87,7 @@ export class StreamSessionManager {
         this.idleReapMs = opts.idleReapMs;
         this.spawnImpl = opts.spawnImpl ?? ((cmd, argv, o) => spawn(cmd, argv, o as never) as ChildProcess);
         this.muxDir = opts.muxDir;
+        this.sshBin = opts.connParams?.sshBin;
         // 策略感知（Astra 十三轮 #1：硬编码 accept-new 抢先生效覆盖调用者 strict）
         this.sshOpts = autonomousSshOpts(opts.connParams);
         this.log = opts.logger ?? noopLogger;
@@ -101,7 +103,7 @@ export class StreamSessionManager {
         // OpenSSH owns ControlPersist and the socket lifecycle.
         const mux = muxFlagsFor(this.destArgs, { disable: this.muxDisabled, dir: this.muxDir, sshOptions: this.sshOpts });
         const argv = [...this.sshOpts, ...mux, ...this.destArgs, "--", command];
-        const child = this.spawnImpl("ssh", argv, {
+        const child = this.spawnImpl(resolveSshBinary(this.sshBin), argv, {
             stdio: [opts.stdinScript === undefined ? "ignore" : "pipe", "pipe", "pipe"],
             env: openSshEnvironment(process.env, this.log),
             windowsHide: true,

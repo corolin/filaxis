@@ -121,6 +121,10 @@ export interface ConnectSshTarget {
     key?: string;
     jump?: string;
     name?: string;
+    /** 是否建立交互式 PTY 握手，缺省 true；false 启用无 PTY 非交互 exec 直连模式 */
+    pty?: boolean;
+    /** 本机 ssh 可执行文件路径（覆盖 FILAXIS_SSH_BIN 与 PATH 上的 ssh） */
+    sshBin?: string;
 }
 
 export interface ConnectSshBatchResult {

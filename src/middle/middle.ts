@@ -33,7 +33,7 @@ export { BATCH_STEP_KINDS } from "../core/file/batch.js";
 import { editFile as coreEditFile, type EditFileResult } from "../core/file/file-edit.js";
 import { noopLogger, type FilaxisLogger } from "../shared/logger.js";
 import { isForwardActive, type CloseForwardResult, type ForwardInfo, type OpenForwardSpec } from "../core/ssh/ssh-forward.js";
-import { layerDisplayName, sshArgsFor } from "../core/ssh/ssh-helpers.js";
+import { enterStepsOf, layerDisplayName, sshArgsFor, type SshConnParams, type SshJumpSpec } from "../core/ssh/ssh-helpers.js";
 import type {
     ConnectIntoResult, ConnectSshBatchResult, ConnectSshResult, ConnectSshTarget,
     LayerInfo, LayerRef, ManagePathResult, Middle, MiddleOps, ObserveResult, ProbeLayerResult, ReadPathResult,
@@ -57,6 +57,10 @@ export interface MiddleOptions {
     sessionCheckIntervalMs?: number;
     /** 已存层表读取函数——按需调用、不缓存；不注入则不读任何层表 */
     savedLayers?: () => Record<string, RuntimeDescriptor>;
+    /** 已存层写入回调（常驻宿主注入，建层后自动持久化；不注入则仅驻留内存） */
+    saveLayer?: (name: string, descriptor: RuntimeDescriptor) => void;
+    /** 已存层删除回调（removeLayer 时同步清理持久化条目） */
+    deleteLayer?: (name: string) => void;
     logger?: FilaxisLogger;
     version?: string;
 }
@@ -80,12 +84,13 @@ export interface LocalMiddle extends Middle {
 export const describeLayer: (descriptor: RuntimeDescriptor) => string = layerDisplayName;
 
 /** connect 目标 → SSH 连接参数（字段缺省即不传，交给运行环境的 ssh 配置） */
-function sshConnParams(target: ConnectSshTarget) {
+function sshConnParams(target: ConnectSshTarget): SshConnParams {
     return {
         ...(target.port != null ? { port: Number(target.port) } : {}),
         ...(target.user ? { user: String(target.user) } : {}),
         ...(target.key ? { keyFile: String(target.key) } : {}),
         ...(target.jump ? { jump: String(target.jump) } : {}),
+        ...(target.sshBin ? { sshBin: String(target.sshBin) } : {}),
     };
 }
 
@@ -272,9 +277,10 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
         });
     };
 
-    /** PTY 通道需要先建链（SSH 层）；同一 driver 只初始化一次 */
+    /** PTY 通道需要先建链（SSH 层）；同一 driver 只初始化一次；pty:false 直接返回交由 exec 拒绝 */
     const ensurePty = async (drv: RuntimeDriver): Promise<void> => {
         if (!(drv instanceof SshPtyDriver) || ptyInitialized.has(drv)) return;
+        if (drv.descriptor.config?.pty === false) return;
         let task = ptyInitInflight.get(drv);
         if (!task) {
             task = drv.init().then(() => { ptyInitialized.add(drv); }).finally(() => { ptyInitInflight.delete(drv); });
@@ -452,6 +458,48 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
         return streams;
     };
 
+    /** 将 jump 参数中的已注册/已存 SSH 层名展开为结构化 SshJumpSpec；未命中则原样返回 */
+    const resolveJumpTarget = (jump: string): string | SshJumpSpec => {
+        const desc = stack.layers.get(jump)?.descriptor ?? savedDescriptor(jump);
+        if (!desc) return jump;
+        if (desc.driver !== "ssh") {
+            throw new Error(`跳板层 '${jump}' 不是 SSH 层（driver=${desc.driver}），不能用作 jump`);
+        }
+        const cfg = desc.config as Record<string, unknown> | undefined;
+        const jumpConn = cfg?.connParams as SshConnParams | undefined;
+        const hops = cfg?.sshHops as unknown[] | undefined;
+        if (hops?.length || enterStepsOf(cfg).length || jumpConn?.jump) {
+            throw new Error(
+                `层 '${jump}' 自身包含跳板/多跳或进入管线，不能直接作为单跳 jump；请改用 connect_layer({ from: '${jump}', enter_cmd: 'ssh ...' })`,
+            );
+        }
+        const rawTarget = desc.target ?? "";
+        if (!rawTarget) {
+            throw new Error(`跳板层 '${jump}' 缺少目标主机信息，不能用作 jump`);
+        }
+        const at = rawTarget.lastIndexOf("@");
+        const targetUser = at > 0 ? rawTarget.slice(0, at) : undefined;
+        const host = at > 0 ? rawTarget.slice(at + 1) : rawTarget;
+        const user = jumpConn?.user ?? targetUser;
+        return {
+            host,
+            ...(user ? { user } : {}),
+            ...(jumpConn?.port != null ? { port: jumpConn.port } : {}),
+            ...(jumpConn?.keyFile ? { keyFile: jumpConn.keyFile } : {}),
+        };
+    };
+
+    const persistLayer = (name: string, descriptor: RuntimeDescriptor): void => {
+        if (!opts.saveLayer) return;
+        try { opts.saveLayer(name, descriptor); }
+        catch (err) { log.warn(`[middle] 层 '${name}' 持久化失败: ${err instanceof Error ? err.message : String(err)}`); }
+    };
+    const forgetPersistedLayer = (name: string): void => {
+        if (!opts.deleteLayer) return;
+        try { opts.deleteLayer(name); }
+        catch (err) { log.warn(`[middle] 删除持久化层 '${name}' 失败: ${err instanceof Error ? err.message : String(err)}`); }
+    };
+
     // ── 操作集 ──
     const ops: MiddleOps = {
         async features() { return stack.features(); },
@@ -460,10 +508,18 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
         async connectSsh(target: ConnectSshTarget): Promise<ConnectSshResult> {
             assertOpen();
             const connParams = sshConnParams(target);
-            const { handle, reused, reusedFrom } = await stack.addLayer(target.name ?? String(target.host), {
+            if (target.jump) connParams.jump = resolveJumpTarget(String(target.jump));
+            const config: Record<string, unknown> = {};
+            if (Object.keys(connParams).length) config.connParams = connParams;
+            if (target.pty === false) config.pty = false;
+            const requestedName = target.name ?? String(target.host);
+            const { handle, reused, reusedFrom } = await stack.addLayer(requestedName, {
                 driver: "ssh", target: String(target.host),
-                config: Object.keys(connParams).length ? { connParams } : undefined,
+                ...(Object.keys(config).length ? { config } : {}),
             });
+            if (!reused || handle.name === requestedName) {
+                persistLayer(handle.name, handle.descriptor);
+            }
             return {
                 layer: handle.name, reused, reusedFrom,
                 note: reused ? "落点已由既有层持有——幂等复用（未重复建连）" : "新层已建并成为默认层",
@@ -509,21 +565,38 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
             const srcName = from ?? stack.activeLayer?.name;
             if (!srcName) throw new Error("无源层——先建立一个层，或显式指定 from");
             const h = await stack.layerInto(srcName, name ?? label ?? enterCmd.slice(0, 30), enterCmd, { label });
+            persistLayer(h.name, h.descriptor);
             return { layer: h.name, target: h.descriptor.target };
         },
         async listLayers() {
-            return {
-                text: stack.layerText(),
-                layers: [...stack.layers.values()].map((h) => ({ name: h.name, driver: h.descriptor.driver, target: h.descriptor.target })),
-            };
+            const layers = [...stack.layers.values()].map((h) => ({ name: h.name, driver: h.descriptor.driver, target: h.descriptor.target }));
+            let text = stack.layerText();
+            if (opts.savedLayers) {
+                const store = opts.savedLayers();
+                const savedOnly = Object.entries(store).filter(([name, desc]) =>
+                    !stack.layers.has(name) && desc && typeof desc === "object");
+                if (savedOnly.length) {
+                    for (const [name, desc] of savedOnly) {
+                        layers.push({ name, driver: desc.driver, target: desc.target });
+                    }
+                    text += `\n已持久化（重启保留，按名调用即自动连接）：\n` +
+                        savedOnly.map(([name, desc]) => `  ${name} [saved] (${layerDisplayName(desc)})`).join("\n");
+                }
+            }
+            return { text, layers };
         },
         async activateLayer({ layer }) {
             await resolveNamed(layer);
             return { layer: stack.setActive(layer).name };
         },
         async removeLayer({ layer, destroy }) {
+            if (!stack.layers.has(layer) && savedDescriptor(layer)) {
+                forgetPersistedLayer(layer);
+                return { layer };
+            }
             await stack.removeLayer(layer, { destroy });
             for (const [key, mappedName] of [...ephemeralLayers.entries()]) if (mappedName === layer) ephemeralLayers.delete(key);
+            forgetPersistedLayer(layer);
             return { layer };
         },
         async probeLayer({ layer }: { layer?: LayerRef }): Promise<ProbeLayerResult> {

@@ -10,7 +10,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import * as crypto from "node:crypto";
 import type { RuntimeDescriptor } from "../base/driver.js";
 import { sshFileStdioRequested, spawnWithFileRedirect } from "./ssh-file-stdio.js";
-import { openSshEnvironment } from "../base/openssh-environment.js";
+import { openSshEnvironment, resolveSshBinary } from "../base/openssh-environment.js";
 import type { FilaxisLogger } from "../../shared/logger.js";
 
 /** 端口透传（随层连接生命周期——层在隧道在，层断即撤） */
@@ -44,6 +44,8 @@ export interface SshConnParams {
     hostKeyPolicy?: "tofu" | "strict";
     /** 自定义 known_hosts 路径（UserKnownHostsFile；strict 模式的信任锚，缺省用户默认） */
     knownHostsFile?: string;
+    /** 本机 ssh 可执行文件路径（如 Git for Windows 的 OpenSSH）；缺省取 FILAXIS_SSH_BIN 或 "ssh" */
+    sshBin?: string;
 }
 
 /** 结构化跳板参数（参数化正门——单跳。多跳请用层模型 sshInto 派生） */
@@ -197,7 +199,9 @@ function renderSshArgs(hop: SshHop, windowsProxy: boolean, remote = false, inter
         const portOpt = js.port ? `-p ${js.port} ` : "";
         const target = proxyQuote(js.user ? `${js.user}@${js.host}` : js.host);
         const batchOpt = interactive ? "" : "-o BatchMode=yes ";
-        args.push("-o", `ProxyCommand=ssh ${batchOpt}${hk}${keyOpt}${portOpt}-W %h:%p ${target}`);
+        const sshBin = remote ? "ssh" : resolveSshBinary(hop.conn.sshBin);
+        const sshCmd = sshBin === "ssh" ? "ssh" : proxyQuote(sshBin);
+        args.push("-o", `ProxyCommand=${sshCmd} ${batchOpt}${hk}${keyOpt}${portOpt}-W %h:%p ${target}`);
     }
     if (keyFile) args.push("-i", remote ? keyFile : expandHomePath(keyFile));
     if (port) args.push("-p", String(port));
@@ -438,16 +442,17 @@ async function lookupSshIdentity(hop: SshHop, logger?: FilaxisLogger): Promise<S
     const cached = identityCache.get(cacheKey);
     if (cached) return cached;
     try {
+        const sshBin = resolveSshBinary(typeof hop === "object" ? hop.conn?.sshBin : undefined);
         const argv = ["-G", ...sshArgsFor(hop)];
         let stdout: string;
         if (sshFileStdioRequested()) {
-            const result = await spawnWithFileRedirect(argv, "", { timeoutMs: 8000, logger });
+            const result = await spawnWithFileRedirect(argv, "", { timeoutMs: 8000, executable: sshBin, logger });
             if (result.exitCode !== 0) return undefined;
             stdout = result.stdout;
         } else {
             const { execFile } = await import("node:child_process");
             const { promisify } = await import("node:util");
-            ({ stdout } = await promisify(execFile)("ssh", argv, {
+            ({ stdout } = await promisify(execFile)(sshBin, argv, {
                 timeout: 8000, windowsHide: true, env: openSshEnvironment(process.env, logger),
             }));
         }
@@ -496,16 +501,17 @@ export async function describeSshIdentitySource(hop: SshHop, logger?: FilaxisLog
     let stderr = "";
     try {
         // argv 构造也在 try 内：非法主机（前导 -）会让 sshArgsFor 抛错——同样按「探测失败」处理
+        const sshBin = resolveSshBinary(typeof hop === "object" ? hop.conn?.sshBin : undefined);
         const argv = ["-v", "-G", ...sshArgsFor(hop)];
         if (sshFileStdioRequested()) {
-            const r = await spawnWithFileRedirect(argv, "", { timeoutMs: 5000, logger });
+            const r = await spawnWithFileRedirect(argv, "", { timeoutMs: 5000, executable: sshBin, logger });
             if (r.exitCode !== 0) return null;
             stdout = r.stdout;
             stderr = r.stderr;
         } else {
             const { execFile } = await import("node:child_process");
             const { promisify } = await import("node:util");
-            ({ stdout, stderr } = await promisify(execFile)("ssh", argv, {
+            ({ stdout, stderr } = await promisify(execFile)(sshBin, argv, {
                 timeout: 5000, windowsHide: true, env: openSshEnvironment(process.env, logger),
             }));
         }

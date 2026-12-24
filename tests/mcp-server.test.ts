@@ -308,7 +308,8 @@ describe("MCP Server（REQ-0003）", () => {
             expect(text).toContain("sys (exec) | status=ok | exit_code=0\nstdout:\nSYS_READY");
             expect(text).toContain("docker (exec) | status=ok | exit_code=0");
             expect(text).toContain("net (exec) | status=ok | exit_code=7\nstderr:\nNET_CHECK");
-            expect(text).toContain("已截断 15 字节，完整输出见 structuredContent");
+            expect(text).toContain("已截断 14 字节，完整输出见 structuredContent");
+            expect(text).toContain("🧵DOCKER_TAIL");
             expect(text).not.toContain("�");
             expect(result.structuredContent.steps[1]!.stdout).toEndWith("🧵DOCKER_TAIL");
             f.write({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run_batch", arguments: { steps, output: "text" } } });

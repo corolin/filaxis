@@ -12,6 +12,15 @@
 
 ---
 
+## 0.3.2
+
+- **[用户]** 常驻宿主（Daemon / `filaxis-mcp`）经 `connect_layer` 建连或派生进入层时自动持久化到本地层表，`manage_layers(action: "list")` 一并展示未加载的已存层（按名调用即自动连接），`remove` 同步清理持久化条目，服务重启不再丢失层表。
+- **[用户]** `connect_layer` 的 `jump` 参数自动识别已注册或已存的 SSH 层名并展开为目标与凭据；若引用非 SSH 层或自带跳板/多跳/进入管线的层，明确拒绝并给出 `enter_cmd` 建议。
+- **[用户]** MCP 文本输出截断（`run_command` / `run_batch`）在预算 `>= 256` 字节时改为保留头 40% + 尾 60%（UTF-8 字节安全），末尾版本号、汇总行与报错不再被一刀切。
+- **[用户]** 新增无 PTY 非交互 exec 直连模式（MCP `connect_layer(..., pty: false)`、CLI `--no-pty`）：跳过交互式 PTY 握手，适用于登录后直接进入交互菜单的防火墙/路由设备；显式拒绝 `channel: "pty"`。
+- **[用户]** 支持通过环境变量 `FILAXIS_SSH_BIN` 或连接参数 `ssh_bin` / `--ssh-bin` 指定本机 `ssh` 可执行文件路径（如 Windows 上选择新版 OpenSSH）。
+- **[用户]** `run_command` 与 `run_batch` 工具说明补充宿主 MCP 客户端 2–3 分钟调用硬超时提醒，引导长任务改用 `start_session`。
+
 ## 0.3.1
 
 - **[用户]** 修复 CLI 与 `filaxis-mcp` 混用 `--enter` 与 `--docker` 时进入管线被重排的问题：改为严格按命令行出现顺序组装 `enterPipeline`（跨机进容器可直接 `--enter "ssh ..." --docker <name>`，先容器再切用户同理）。

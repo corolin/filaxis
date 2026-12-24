@@ -553,10 +553,20 @@ function outputPreviews(output: { stdout?: string; stderr?: string }, limit: num
 function preview(text: string, limit: number, hint: string): string {
     const total = Buffer.byteLength(text, "utf8");
     if (total <= limit) return text;
-    const bytes = Buffer.from(text.slice(0, limit + 1), "utf8");
-    let end = limit;
-    while ((bytes[end]! & 0xc0) === 0x80) end--;
-    return `${bytes.subarray(0, end).toString("utf8")}\n[已截断 ${total - end} 字节${hint}]`;
+    const buf = Buffer.from(text, "utf8");
+    if (limit < 256) {
+        let end = limit;
+        while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+        return `${buf.subarray(0, end).toString("utf8")}\n[已截断 ${total - end} 字节${hint}]`;
+    }
+    let headEnd = Math.floor(limit * 0.4);
+    while (headEnd > 0 && (buf[headEnd]! & 0xc0) === 0x80) headEnd--;
+    let tailStart = total - (limit - headEnd);
+    if (tailStart <= headEnd) return text;
+    while (tailStart < total && (buf[tailStart]! & 0xc0) === 0x80) tailStart++;
+    const omitted = tailStart - headEnd;
+    if (omitted <= 0) return text;
+    return `${buf.subarray(0, headEnd).toString("utf8")}\n[已截断 ${omitted} 字节${hint}]\n${buf.subarray(tailStart).toString("utf8")}`;
 }
 
 /** 其他工具保留一行摘要。 */
