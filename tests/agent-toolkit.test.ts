@@ -488,6 +488,27 @@ test("observe_stream opens with initial frames, supports incremental reads, and 
     }
 }, 15000);
 
+test("observe_stream clamps over-limit limit/wait_ms and reports warnings instead of rejecting", async () => {
+    const stack = new RuntimeStack();
+    const local = new (await import("../src/core/local/local-driver.js")).LocalRuntimeDriver();
+    await stack.addLayer("selected", local);
+    const toolkit = createAgentToolkit(stack, { driver: {} as RuntimeDriver });
+    try {
+        const opened = await toolkit.handlers.observe_stream({ command: "echo CLAMPED", layer: "selected", limit: 5000, wait_ms: 60000 });
+        expect(opened.frames.map((frame) => frame.text)).toEqual(["CLAMPED"]);
+        expect(opened.warnings).toEqual([expect.stringMatching(/^limit 5000 超过上限，已按 200 读取/), expect.stringMatching(/^wait_ms 60000 超过上限，已按 30000 等待/)]);
+        const followUp = await toolkit.handlers.observe_stream({ window_id: opened.window_id, since_seq: opened.last_delivered_seq, limit: 999 });
+        expect(followUp.warnings).toHaveLength(1);
+        expect(followUp.timed_out).toBeUndefined();
+        // 语义用错仍然拒绝：等待只属于 since_seq 增量续读
+        await expect(toolkit.handlers.observe_stream({ window_id: opened.window_id, wait_ms: 5000 })).rejects.toThrow(/仅用于 since_seq/);
+        await expect(toolkit.handlers.observe_stream({ command: "echo X", layer: "selected", wait_ms: -1 })).rejects.toThrow(/非负整数/);
+        await toolkit.handlers.close_stream({ window_id: opened.window_id });
+    } finally {
+        toolkit.dispose?.();
+    }
+}, 15000);
+
 describe("12-tool convergence coverage (read_path, edit_file write, manage_path, transfer_file, connect_layer, manage_layers)", () => {
     test("read_path falls back cleanly when custom driver stat omits isDirectory", async () => {
         const customDrv = {

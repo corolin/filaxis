@@ -12,6 +12,12 @@
 
 ---
 
+## 0.3.1
+
+- **[用户]** 修复 CLI 与 `filaxis-mcp` 混用 `--enter` 与 `--docker` 时进入管线被重排的问题：改为严格按命令行出现顺序组装 `enterPipeline`（跨机进容器可直接 `--enter "ssh ..." --docker <name>`，先容器再切用户同理）。
+- **[用户]** 观察窗 `limit`（上限 200）与 `waitMs`（上限 30000）超上限时改为钳制到上限并在结果的 `warnings` 中提示（CLI 打印到 stderr），不再直接报错拒绝。
+- **[用户]** 目标 SSH 认证失败且无在场身份文件时，诊断信息补充「裸 IP 不会匹配 ssh config 的 Host 别名，可改用别名、显式 `--key` 或 `ssh-agent`」提示。
+
 ## 0.3.0
 
 > 架构级调整，含不兼容变更。设计见 [REQ-0004](./drafts/REQ-0004-layering.md)。
