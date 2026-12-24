@@ -1709,6 +1709,10 @@ describe("DSH 评估 2026-11-26：ssh 自主化选项与认证诊断", () => {
         expect(target).toContain("未显式指定");
         expect(target).toContain("--key：D:/keys/absent（文件不存在！）");
         expect(target).not.toContain("出路"); // 出路三条是跳板专属
+        // 目标角色且无在场身份文件、未传 --key：提示裸 IP 不会匹配 ssh config 别名
+        const targetNoIdentity = formatAuthFailureDiagnosis({ role: "target", label: "root@10.0.0.1", userGiven: true, source: mk(false) });
+        expect(targetNoIdentity).toContain("没有任何在场的身份文件");
+        expect(targetNoIdentity).toContain("写裸 IP 不会匹配该条目");
         // 探测失败：只留不依赖来源的说明，不崩
         const degraded = formatAuthFailureDiagnosis({ role: "jump", label: "j", userGiven: false, source: null });
         expect(degraded).toContain("[跳板认证失败]");

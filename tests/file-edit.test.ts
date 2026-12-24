@@ -504,6 +504,34 @@ describe("CLI 冒烟（bun bin/filaxis.ts）", () => {
         expect(out3).toContain("无已保存层");
         rmSync(d6, { recursive: true, force: true });
     }, 60_000);
+
+    test("layer save 保持 --enter 与 --docker 的命令行先后顺序", async () => {
+        const { execSync } = await import("node:child_process");
+        const d7 = mkdtempSync(join(tmpdir(), "fx-layer-order-"));
+        const storePath = join(d7, "layers.json").replace(/\\/g, "/");
+        const env = { ...process.env, FILAXIS_LAYERS: storePath };
+        try {
+            execSync(
+                'bun bin/filaxis.ts layer save hop-ctr --host bastion --enter "ssh worker-01" --docker app --docker-shell bash',
+                { encoding: "utf-8", env, windowsHide: true },
+            );
+            execSync(
+                'bun bin/filaxis.ts layer save ctr-su --host web-01 --docker app --enter "su - deploy"',
+                { encoding: "utf-8", env, windowsHide: true },
+            );
+            const store = JSON.parse(readFileSync(storePath, "utf-8")) as Record<string, { config?: { enterPipeline?: Array<{ cmd: string }> } }>;
+            expect(store["hop-ctr"]?.config?.enterPipeline?.map((s) => s.cmd)).toEqual([
+                "ssh worker-01",
+                "docker exec -i app bash",
+            ]);
+            expect(store["ctr-su"]?.config?.enterPipeline?.map((s) => s.cmd)).toEqual([
+                "docker exec -i app sh",
+                "su - deploy",
+            ]);
+        } finally {
+            rmSync(d7, { recursive: true, force: true });
+        }
+    }, 60_000);
 });
 
 // GPT Sol 五十九期 P1-1：240 字符长文件名编辑——CAS 核验已改原路径（58 P2-4），

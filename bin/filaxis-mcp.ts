@@ -34,8 +34,9 @@ const argv = process.argv.slice(2);
 const o: {
     host?: string; port?: number; user?: string; key?: string; jump?: string;
     hop: string[]; enter: string[]; layer?: string; docker?: string;
+    enterOps: Array<{ kind: "enter"; cmd: string } | { kind: "docker"; name: string }>;
     noDaemon?: boolean; daemonDir?: string;
-} = { hop: [], enter: [] };
+} = { hop: [], enter: [], enterOps: [] };
 function optionValue(index: number): string {
     const value = argv[index + 1];
     if (!value || value.startsWith("-")) {
@@ -68,9 +69,21 @@ for (let i = 0; i < argv.length; i++) {
         case "--key": o.key = optionValue(i); i++; break;
         case "-J": case "--jump": o.jump = optionValue(i); i++; break;
         case "--hop": o.hop.push(optionValue(i)); i++; break;
-        case "--enter": o.enter.push(optionValue(i)); i++; break;
+        case "--enter": {
+            const cmd = optionValue(i);
+            o.enter.push(cmd);
+            o.enterOps.push({ kind: "enter", cmd });
+            i++;
+            break;
+        }
         case "--layer": o.layer = optionValue(i); i++; break;
-        case "--docker": o.docker = optionValue(i); i++; break;
+        case "--docker": {
+            const name = optionValue(i);
+            o.docker = name;
+            o.enterOps.push({ kind: "docker", name });
+            i++;
+            break;
+        }
         case "--no-daemon": o.noDaemon = true; break;
         case "--daemon-dir": {
             const v = argv[++i];
@@ -155,8 +168,11 @@ async function main(): Promise<void> {
             const at = h.lastIndexOf("@");
             return at > 0 ? { host: h.slice(at + 1), conn: { user: h.slice(0, at) } } : h;
         });
-        if (o.enter.length) config.enterPipeline = o.enter.map((c) => ({ cmd: c }));
-        if (o.docker) config.enterPipeline = [...(config.enterPipeline as unknown[] ?? []), { cmd: `docker exec -i ${o.docker} sh` }];
+        if (o.enterOps.length) {
+            config.enterPipeline = o.enterOps.map((op) =>
+                op.kind === "docker" ? { cmd: `docker exec -i ${op.name} sh` } : { cmd: op.cmd },
+            );
+        }
         descriptor = { driver: "ssh", target: o.host, ...(Object.keys(config).length ? { config } : {}) };
     }
     const middle = createMiddle({ descriptor, savedLayers: loadLayerStore, logger });

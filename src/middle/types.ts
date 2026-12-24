@@ -86,6 +86,8 @@ export interface StreamResult {
     gap?: boolean;
     /** 等待了 waitMs 仍一帧未到 */
     timedOut?: boolean;
+    /** 参数被钳制时的提示（如 waitMs 超上限按上限等待）——走返回值，调用方未必看得到日志 */
+    warnings?: string[];
 }
 
 export interface StreamSummary {

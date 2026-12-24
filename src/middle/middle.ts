@@ -331,11 +331,26 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
         if (!window || window.closed) throw new Error(`观察窗 '${windowId}' 不存在或已关闭`);
         return window;
     };
+    /** 单次读取的帧数与等待时长上限；超出时钳到上限并在结果里带 warnings（不拒绝——调用方白跑一次只会原样重试） */
+    const STREAM_LIMIT_MAX = 200;
+    const STREAM_WAIT_MS_MAX = 30_000;
+    function clampStreamArgs(limit: number, waitMs: number): { limit: number; waitMs: number; warnings: string[] } {
+        if (!Number.isSafeInteger(limit) || limit < 1) throw new Error(`limit 须为 ≥1 的整数（收到 ${limit}）`);
+        if (!Number.isSafeInteger(waitMs) || waitMs < 0) throw new Error(`waitMs 须为非负整数（收到 ${waitMs}）`);
+        const warnings: string[] = [];
+        const clampedLimit = Math.min(limit, STREAM_LIMIT_MAX);
+        const clampedWaitMs = Math.min(waitMs, STREAM_WAIT_MS_MAX);
+        if (clampedLimit !== limit) warnings.push(`limit ${limit} 超过上限，已按 ${STREAM_LIMIT_MAX} 读取（其余凭 lastDeliveredSeq 续读）`);
+        if (clampedWaitMs !== waitMs) warnings.push(`wait_ms ${waitMs} 超过上限，已按 ${STREAM_WAIT_MS_MAX} 等待（超时后窗口继续接收，可续读）`);
+        for (const warning of warnings) log.warn(warning);
+        return { limit: clampedLimit, waitMs: clampedWaitMs, warnings };
+    }
     function formatStreamResult(
         windowId: string,
         result: { oldestSeq: number; newestSeq: number; stale: boolean; frames: StreamResult["frames"]; exitCode?: number | null; error?: string; lastDeliveredSeq?: number; gap?: boolean },
         waitMs: number,
         meta?: { displayName?: string; layer?: string },
+        warnings?: string[],
     ): StreamResult {
         return {
             windowId,
@@ -350,6 +365,7 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
             ...(result.lastDeliveredSeq !== undefined ? { lastDeliveredSeq: result.lastDeliveredSeq } : {}),
             ...(result.gap ? { gap: true } : {}),
             ...(waitMs > 0 && !result.frames.length && !result.gap && !result.stale ? { timedOut: true } : {}),
+            ...(warnings?.length ? { warnings } : {}),
         };
     }
     const sleepUntil = (deadline: number) => new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, Math.min(50, deadline - Date.now()))));
@@ -856,6 +872,9 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
         async openStream({ layer, command, stream, name, limit = 20, waitMs = 0, cwd }) {
             assertOpen();
             if (typeof command !== "string" || !command.trim()) throw new Error("command 需为非空字符串");
+            const clamped = clampStreamArgs(limit, waitMs);
+            limit = clamped.limit;
+            waitMs = clamped.waitMs;
             const drv = await resolveLayerRef(layer);
             if (observationDisposed) throw new Error("观察窗已关闭");
             if (typeof drv.openStreamWindow !== "function") {
@@ -886,9 +905,12 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
                 requireWindow(id);
                 res = requireWindow(id).peekSince(0, limit);
             }
-            return formatStreamResult(id, res, waitMs, streamMeta.get(id));
+            return formatStreamResult(id, res, waitMs, streamMeta.get(id), clamped.warnings);
         },
         async peekStream({ windowId, afterSeq, beforeSeq, windowMs, limit = 20, waitMs = 0, stream }) {
+            const clamped = clampStreamArgs(limit, waitMs);
+            limit = clamped.limit;
+            waitMs = clamped.waitMs;
             pruneStreamMeta();
             const selected = stream === "both" ? undefined : stream;
             const read = (w: StreamWindow) => afterSeq !== undefined ? w.peekSince(afterSeq, limit, undefined, selected)
@@ -901,7 +923,7 @@ export function createMiddle(opts: MiddleOptions = {}): LocalMiddle {
                 await sleepUntil(deadline);
                 res = read(requireWindow(windowId));
             }
-            return formatStreamResult(windowId, res, waitMs, streamMeta.get(windowId));
+            return formatStreamResult(windowId, res, waitMs, streamMeta.get(windowId), clamped.warnings);
         },
         async closeStream({ windowId }) {
             requireWindow(windowId);
