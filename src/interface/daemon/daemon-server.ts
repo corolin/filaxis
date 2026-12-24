@@ -18,7 +18,7 @@ import { createAgentToolkit, type AgentToolkit } from "../mcp/agent-toolkit.js";
 import { McpProtocolHandler } from "../mcp/mcp-server.js";
 import { CALLER_CWD_HEADER, decodeCallerCwd } from "../mcp/call-context.js";
 import { noopLogger, type FilaxisLogger } from "../../shared/logger.js";
-import { loadLayerStore } from "../../middle/layer-store.js";
+import { deleteLayerEntry, loadLayerStore, saveLayerEntry } from "../../middle/layer-store.js";
 import { createMiddle, type LocalMiddle } from "../../middle/middle.js";
 import { PROTOCOL_VERSION, REMOTE_OP_NAMES } from "../../middle/protocol.js";
 import type { StreamSummary } from "../../middle/types.js";
@@ -126,6 +126,8 @@ export class DaemonServer {
             windowRegistry: opts.windowRegistry,
             // Daemon 是这台机器上的常驻宿主：已存层表在这里注入（界面层不必再随请求下发）
             savedLayers: loadLayerStore,
+            saveLayer: saveLayerEntry,
+            deleteLayer: deleteLayerEntry,
             logger: this.log,
             version: this.version,
         });

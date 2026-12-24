@@ -22,7 +22,7 @@ import { probeDaemon, spawnDaemonBackground, waitForDaemon, assertDaemonProtocol
 import { isPidAlive, readDaemonLock } from "../src/interface/daemon/daemon-files.js";
 import { createAgentToolkit } from "../src/interface/mcp/agent-toolkit.js";
 import { createMiddle } from "../src/middle/middle.js";
-import { loadLayerStore } from "../src/middle/layer-store.js";
+import { deleteLayerEntry, loadLayerStore, saveLayerEntry } from "../src/middle/layer-store.js";
 import type { RuntimeDescriptor } from "../src/core/base/driver.js";
 import type { FilaxisLogger } from "../src/shared/logger.js";
 import { dirname, extname, join } from "node:path";
@@ -175,7 +175,13 @@ async function main(): Promise<void> {
         }
         descriptor = { driver: "ssh", target: o.host, ...(Object.keys(config).length ? { config } : {}) };
     }
-    const middle = createMiddle({ descriptor, savedLayers: loadLayerStore, logger });
+    const middle = createMiddle({
+        descriptor,
+        savedLayers: loadLayerStore,
+        saveLayer: saveLayerEntry,
+        deleteLayer: deleteLayerEntry,
+        logger,
+    });
     const tk = createAgentToolkit(middle.stack, { middle });
     new McpServer({
         toolkit: tk,

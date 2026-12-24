@@ -20,6 +20,7 @@ import {
 } from "../core/ssh/ssh-helpers.js";
 import type { SessionEvent } from "../core/base/session-types.js";
 import type { OpenForwardSpec, ForwardInfo, CloseForwardResult } from "../core/ssh/ssh-forward.js";
+import { resolveSshBinary } from "../core/base/openssh-environment.js";
 import { noopLogger, type FilaxisLogger } from "../shared/logger.js";
 
 export type FilaxisEvents =
@@ -943,7 +944,7 @@ export class RuntimeStack {
                 probe.on("close", (code) => resolve(code === 0));
                 probe.on("error", () => resolve(false));
             });
-        const [sshOk, sftpOk, tmuxOk] = await Promise.all([has("ssh"), has("sftp"), has("tmux")]);
+        const [sshOk, sftpOk, tmuxOk] = await Promise.all([has(resolveSshBinary()), has("sftp"), has("tmux")]);
         this.featuresCache = {
             mux: process.platform !== "win32" && sshOk,
             sftp: sftpOk,

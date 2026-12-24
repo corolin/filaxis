@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import * as fsSync from "node:fs";
 import * as crypto from "node:crypto";
-import { openSshEnvironment } from "../base/openssh-environment.js";
+import { openSshEnvironment, resolveSshBinary } from "../base/openssh-environment.js";
 import type { FilaxisLogger } from "../../shared/logger.js";
 import { ExecCapture } from "../base/exec-capture.js";
 
@@ -11,13 +11,13 @@ export function sshFileStdioRequested(): boolean {
 
 /** 直接启动 SSH 或 SFTP，将标准流绑定到临时文件描述符，最后读回双流。 */
 export async function spawnWithFileRedirect(argv: string[], stdinCmd: string, opts: {
-    timeoutMs?: number; signal?: AbortSignal; executable?: "ssh" | "sftp"; logger?: FilaxisLogger;
+    timeoutMs?: number; signal?: AbortSignal; executable?: string; logger?: FilaxisLogger;
     maxOutputBytes?: number; stdoutMarker?: string;
 } = {}): Promise<{
     stdout: string; stderr: string; exitCode: number | null; stdoutCapture?: ExecCapture; stderrCapture?: ExecCapture;
 }> {
     if (opts.maxOutputBytes !== undefined) new ExecCapture(opts.maxOutputBytes); // validate before spawn
-    const executable = opts.executable ?? "ssh";
+    const executable = opts.executable ?? resolveSshBinary();
     const os = await import("node:os");
     const fsp = await import("node:fs/promises");
     const nonce = crypto.randomBytes(6).toString("hex");

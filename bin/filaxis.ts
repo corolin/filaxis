@@ -32,8 +32,7 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from "
 import { randomUUID } from "node:crypto";
 import { dirname, extname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { withLocalWriteLock } from "./local-write-lock.js";
-import { layerStorePath, loadLayerStore } from "../src/middle/layer-store.js";
+import { layerStorePath, loadLayerStore, updateLayerStore } from "../src/middle/layer-store.js";
 import type { SshConnParams } from "../src/core/ssh/ssh-helpers.js";
 import { version as pkgVersion } from "../package.json" with { type: "json" };
 
@@ -75,18 +74,18 @@ function strArg(argv: string[], i: number): string {
 
 const batchValueOptions = new Set([
     "--host", "--user", "--port", "--key", "-J", "--jump", "--hop", "--enter",
-    "--docker", "--docker-shell", "--docker-runtime", "--forward", "--host-key", "--known-hosts",
+    "--docker", "--docker-shell", "--docker-runtime", "--forward", "--host-key", "--known-hosts", "--ssh-bin",
     "--layer", "--request-file", "--daemon-dir", "--max-parallel", "--out-dir",
 ]);
 /** batch 模式下的无值开关（其余 `-` 开头的一律拒绝：batch 不接受位置参数） */
-const batchFlagOptions = new Set(["--stdin-json", "--no-daemon", "--no-stop-on-fail"]);
+const batchFlagOptions = new Set(["--stdin-json", "--no-daemon", "--no-stop-on-fail", "--no-pty"]);
 
 function parseOpts(argv: string[], mode: "default" | "strict" | "batch" = "default"): {
     host?: string; user?: string; port?: number; key?: string;
     jump?: string; hop: string[]; enter: string[];
     enterOps: Array<{ kind: "enter"; cmd: string } | { kind: "docker"; name: string }>;
     docker?: string; dockerShell?: string; dockerRuntime?: string;
-    forward: string[]; hostKey?: string; knownHosts?: string;
+    forward: string[]; hostKey?: string; knownHosts?: string; sshBin?: string; noPty?: boolean;
     layer?: string;
     timeout?: number; duration?: number; stream?: "stdout" | "stderr" | "both"; all?: boolean;
     /** batch 开关（DSH 评估 2026-11-26 #6）：覆盖计划里的 maxParallel / stopOnFail */
@@ -138,6 +137,8 @@ function parseOpts(argv: string[], mode: "default" | "strict" | "batch" = "defau
                 break;
             }
             case "--pty": o.pty = true; break;
+            case "--no-pty": o.noPty = true; break;
+            case "--ssh-bin": o.sshBin = strArg(argv, i); i++; break;
             case "--docker": {
                 const name = dockerArg(argv, i);
                 o.docker = name;
@@ -281,8 +282,10 @@ function buildSshDescriptor(opts: ReturnType<typeof parseOpts>): RuntimeDescript
         connParams.hostKeyPolicy = opts.hostKey;
     }
     if (opts.knownHosts) connParams.knownHostsFile = opts.knownHosts;
+    if (opts.sshBin) connParams.sshBin = opts.sshBin;
     const config: Record<string, unknown> = {};
     if (Object.keys(connParams).length) config.connParams = connParams;
+    if (opts.noPty) config.pty = false;
     // ② sshHops 逐跳链（每跳 user@host[:port]，顺序=链序；密钥共享 --key——
     //    每跳独立密钥等极端拓扑走 SDK descriptor）
     if (opts.hop.length) config.sshHops = opts.hop.map(parseHopSpec);
@@ -305,24 +308,7 @@ function buildSshDescriptor(opts: ReturnType<typeof parseOpts>): RuntimeDescript
     return { driver: "ssh", target: opts.host!, config };
 }
 
-// ── 层快照存储（CLI 跨调用共享——A 方案；FILAXIS_LAYERS 可覆盖路径） ──
-// 读取在 src/middle/layer-store.ts（MCP 入口与 Daemon 同源——三路对层名与层通配的解析一致）
-function updateLayerStore<T>(update: (store: Record<string, RuntimeDescriptor>) => T): T {
-    const path = layerStorePath();
-    mkdirSync(dirname(path), { recursive: true });
-    return withLocalWriteLock(path, "层快照", () => {
-        const store = loadLayerStore();
-        const result = update(store);
-        const temporary = `${path}.${randomUUID()}.tmp`;
-        try {
-            writeFileSync(temporary, JSON.stringify(store, null, 2), { flag: "wx", mode: 0o600 });
-            renameSync(temporary, path);
-        } finally {
-            try { unlinkSync(temporary); } catch { /* rename 后临时路径已消失 */ }
-        }
-        return result;
-    });
-}
+// ── 层快照存储（读写与原子锁统一收口在 src/middle/layer-store.ts） ──
 
 function handleLayerCmd(sub: string | undefined, rest: ReturnType<typeof parseOpts>): void {
     if (sub === "save") {
@@ -565,7 +551,7 @@ function validateCliTargetOptions(opts: ReturnType<typeof parseOpts>): void {
     if (opts.layer && opts.host) throw new Error("--layer 与 --host 互斥（层路径已持久化——改路径请 filaxis layer save 覆盖）");
     if (!opts.host && (opts.user !== undefined || opts.port !== undefined || opts.key !== undefined ||
         opts.jump || opts.hop.length || opts.enter.length || opts.docker || opts.dockerRuntime ||
-        opts.dockerShell || opts.forward.length || opts.hostKey || opts.knownHosts)) {
+        opts.dockerShell || opts.forward.length || opts.hostKey || opts.knownHosts || opts.sshBin || opts.noPty)) {
         throw new Error("SSH 连接参数需要 --host（已保存层请修改快照）");
     }
 }
@@ -804,7 +790,7 @@ async function runCliBatch(o: ReturnType<typeof parseOpts>, middle: Middle): Pro
     if (o.layer && o.host) throw new Error("--layer 与 --host 互斥");
     if (!o.host && (o.user !== undefined || o.port !== undefined || o.key !== undefined
         || o.jump || o.hop.length || o.enter.length || o.docker || o.dockerRuntime || o.dockerShell
-        || o.forward.length || o.hostKey || o.knownHosts)) {
+        || o.forward.length || o.hostKey || o.knownHosts || o.sshBin || o.noPty)) {
         throw new Error("batch 的 SSH 连接参数需要 --host；已保存层请在快照内配置");
     }
     if (Boolean(o.requestFile) === Boolean(o.stdinJson)) {

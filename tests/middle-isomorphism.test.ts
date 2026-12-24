@@ -63,7 +63,12 @@ const HOSTS: Host[] = [
         dir: "ephemeral",
         async open() {
             // 层表读取函数每次调用都取「当前用例」的层表（由 runCase 在开始时刷新）
-            const middle = createMiddle({ savedLayers: () => currentStore, version: "iso" });
+            const middle = createMiddle({
+                savedLayers: () => currentStore,
+                saveLayer: (name, descriptor) => { currentStore[name] = descriptor; },
+                deleteLayer: (name) => { delete currentStore[name]; },
+                version: "iso",
+            });
             return { middle, close: () => middle.shutdown() };
         },
     },
@@ -96,7 +101,12 @@ let root: string | undefined;
 
 beforeAll(async () => {
     root = mkdtempSync(join(tmpdir(), "fx-iso-"));
-    sdkMiddle = createMiddle({ savedLayers: () => currentStore, version: "iso" });
+    sdkMiddle = createMiddle({
+        savedLayers: () => currentStore,
+        saveLayer: (name, descriptor) => { currentStore[name] = descriptor; },
+        deleteLayer: (name) => { delete currentStore[name]; },
+        version: "iso",
+    });
     daemonDir = join(root, "daemon");
     mkdirSync(daemonDir, { recursive: true });
     daemonStorePath = join(root, "daemon-layers.json");

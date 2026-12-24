@@ -17,7 +17,7 @@ import { StreamSessionManager } from "../stream/stream-session-manager.js";
 import type { ObservationWindowOptions, StreamWindowRegistry } from "../stream/stream-window.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { sshFileStdioRequested, spawnWithFileRedirect } from "./ssh-file-stdio.js";
-import { openSshEnvironment } from "../base/openssh-environment.js";
+import { openSshEnvironment, resolveSshBinary } from "../base/openssh-environment.js";
 import { StringDecoder } from "node:string_decoder";
 import { ExecCapture, parseCompletionMarker } from "../base/exec-capture.js";
 import * as crypto from "node:crypto";
@@ -75,12 +75,12 @@ class PtyLink {
         return `; echo __FILAXIS_FB_${this.fallbackNonce}_${step}_$?_$$`;
     }
 
-    attach(args: string[], logger?: FilaxisLogger): void {
+    attach(args: string[], logger?: FilaxisLogger, sshBin?: string): void {
         this.fallbackNonce = crypto.randomBytes(16).toString("hex");
         this.fallbackSteps.clear();
         this.fallbackSeen = undefined;
         const spawnAt = Date.now();
-        this.proc = spawn("ssh", args, {
+        this.proc = spawn(resolveSshBinary(sshBin), args, {
             stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: openSshEnvironment(process.env, logger),
         });
         // spawn error 监听（Sol 87 P1-4）：ssh 不在 PATH 时 ENOENT 是异步 error
@@ -480,6 +480,7 @@ export class SshPtyDriver implements RuntimeDriver {
     private static readonly RECONNECT_DELAYS_MS = [2_000, 5_000, 10_000];
 
     private get useFileStdio(): boolean { return this.fileStdioLayer || sshFileStdioRequested(); }
+    private get noPty(): boolean { return this.descriptor.config?.pty === false; }
 
     constructor(descriptor: RuntimeDescriptor, opts: SshPtyDriverOptions = {}) {
         // 拼错键防线（第十二季用户警示）：connParam/enterPipelines 等疑似拼写变体
@@ -621,12 +622,12 @@ export class SshPtyDriver implements RuntimeDriver {
         const rootHop: SshHop = connParams ? { host: target, conn: connParams } : target;
 
         this.layerShellGone = undefined;
-        if (this.useFileStdio) {
+        if (this.useFileStdio || this.noPty) {
             const probe = await this.execChannel(":", { timeoutMs: 20_000 });
             if (probe.exitCode !== 0) {
                 throw new Error(`SSH 层非交互探测失败（exit=${probe.exitCode}）: ${probe.stderr.trim()}`);
             }
-            this.fileStdioLayer = true;
+            if (this.useFileStdio) this.fileStdioLayer = true;
             this.effectiveUser = probe.effectiveUser;
             this.layerState = "active";
             this.lastActivityAt = Date.now();
@@ -638,7 +639,7 @@ export class SshPtyDriver implements RuntimeDriver {
             this.log.warn(`[SshPty] 内层 shell 已退出，层退化：${evidence}——连接仍在但已非本层环境`);
         };
 
-        this.link.attach(rootSshSpawnArgs(sshArgsFor(rootHop, { interactive: true }), connParams), this.log);
+        this.link.attach(rootSshSpawnArgs(sshArgsFor(rootHop, { interactive: true }), connParams), this.log, connParams?.sshBin);
         try { await this.link.handshake(`ssh ${hopLabel(rootHop)}`); }
         catch (error) { this.link.kill(); throw error; }
         for (const hop of hops) {
@@ -797,6 +798,7 @@ export class SshPtyDriver implements RuntimeDriver {
         if (this.layerShellGone) throw new Error(`层已退化：内层 shell 已退出（${this.layerShellGone.slice(0, 60)}）——连接仍在但已非本层环境`);
         if (this.reconnecting) throw new Error("连接意外断开，自动重连中——请稍后重试");
         if (options?.channel === "pty") {
+            if (this.noPty) throw new Error("该 SSH 层已启用非交互直连模式（pty: false），不支持 pty 通道；请使用默认 exec 通道");
             if (options.maxOutputBytes !== undefined) throw new Error("PTY 不支持限制 exec 输出采集");
             if (this.useFileStdio) throw fileStdioUnsupported("交互 PTY");
             // env 显式拒绝（十轮自挖）：PTY 键入回显会混入输出捕获——exec 通道
@@ -891,7 +893,8 @@ export class SshPtyDriver implements RuntimeDriver {
             // 直接走文件中转（管道句柄在受限沙箱里被拦截——ssh 秒退 255 零输出）
             if (fileStdio) {
                 void spawnWithFileRedirect(argv, render.stdinCmd, {
-                    timeoutMs: options?.timeoutMs, signal: options?.signal, logger: this.log, maxOutputBytes: options?.maxOutputBytes, stdoutMarker: marker,
+                    timeoutMs: options?.timeoutMs, signal: options?.signal, executable: resolveSshBinary(connParams?.sshBin),
+                    logger: this.log, maxOutputBytes: options?.maxOutputBytes, stdoutMarker: marker,
                 }).then((r) => {
                     const completion = parseCompletionMarker(r.stdout, marker, r.stdoutCapture?.completionMarker);
                     if (!completion) {
@@ -913,7 +916,7 @@ export class SshPtyDriver implements RuntimeDriver {
             const stdout = new ExecCapture(options?.maxOutputBytes, marker);
             const stderr = new ExecCapture(options?.maxOutputBytes);
             const spawnAt = Date.now();
-            const p = spawn("ssh", argv, {
+            const p = spawn(resolveSshBinary(connParams?.sshBin), argv, {
                 env: openSshEnvironment(process.env, this.log),
                 windowsHide: true,
                 // 本地 ssh 进程启动目录不用 options.cwd（GPT Astra 十轮 #1）：cwd 是
