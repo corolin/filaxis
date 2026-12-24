@@ -84,6 +84,7 @@ const batchFlagOptions = new Set(["--stdin-json", "--no-daemon", "--no-stop-on-f
 function parseOpts(argv: string[], mode: "default" | "strict" | "batch" = "default"): {
     host?: string; user?: string; port?: number; key?: string;
     jump?: string; hop: string[]; enter: string[];
+    enterOps: Array<{ kind: "enter"; cmd: string } | { kind: "docker"; name: string }>;
     docker?: string; dockerShell?: string; dockerRuntime?: string;
     forward: string[]; hostKey?: string; knownHosts?: string;
     layer?: string;
@@ -103,7 +104,7 @@ function parseOpts(argv: string[], mode: "default" | "strict" | "batch" = "defau
     positional: string[];
 } {
     const o: ReturnType<typeof parseOpts> = {
-        positional: [], hop: [], enter: [], forward: [],
+        positional: [], hop: [], enter: [], enterOps: [], forward: [],
         dynLocal: [], dynRemote: [], dynDynamic: [],
     };
     let noMoreOpts = false; // `--` 后全 positional（Astra 二十五期 #2：业务命令里的 --layer 等字面量曾被吞成选项——错层/丢参数）
@@ -129,9 +130,21 @@ function parseOpts(argv: string[], mode: "default" | "strict" | "batch" = "defau
             case "--key": o.key = strArg(argv, i); i++; break;
             case "-J": case "--jump": o.jump = strArg(argv, i); i++; break;
             case "--hop": o.hop.push(strArg(argv, i)); i++; break;
-            case "--enter": o.enter.push(strArg(argv, i)); i++; break;
+            case "--enter": {
+                const cmd = strArg(argv, i);
+                o.enter.push(cmd);
+                o.enterOps.push({ kind: "enter", cmd });
+                i++;
+                break;
+            }
             case "--pty": o.pty = true; break;
-            case "--docker": o.docker = dockerArg(argv, i); i++; break;
+            case "--docker": {
+                const name = dockerArg(argv, i);
+                o.docker = name;
+                o.enterOps.push({ kind: "docker", name });
+                i++;
+                break;
+            }
             case "--docker-shell": o.dockerShell = dockerArg(argv, i); i++; break;
             case "--docker-runtime": o.dockerRuntime = dockerArg(argv, i); i++; break;
             case "--forward": o.forward.push(strArg(argv, i)); i++; break;
@@ -273,17 +286,21 @@ function buildSshDescriptor(opts: ReturnType<typeof parseOpts>): RuntimeDescript
     // ② sshHops 逐跳链（每跳 user@host[:port]，顺序=链序；密钥共享 --key——
     //    每跳独立密钥等极端拓扑走 SDK descriptor）
     if (opts.hop.length) config.sshHops = opts.hop.map(parseHopSpec);
-    // ③ enterPipeline 有序进入管线（--docker 糖在前 + --enter 按序追加；label
+    // ③ enterPipeline 有序进入管线（按命令行出现顺序组装 --enter 与 --docker；label
     //    截取 cmd 前 30 字符=原版 push_enter 默认同款）
     const enterSteps: Array<{ cmd: string; label: string }> = [];
-    if (opts.docker) {
-        const runtime = opts.dockerRuntime ?? "docker";
-        enterSteps.push({
-            cmd: `${runtime} exec -i ${opts.docker} ${opts.dockerShell ?? "sh"}`,
-            label: `${runtime}:${opts.docker}`,
-        });
+    const runtime = opts.dockerRuntime ?? "docker";
+    const dockerShell = opts.dockerShell ?? "sh";
+    for (const op of opts.enterOps) {
+        if (op.kind === "docker") {
+            enterSteps.push({
+                cmd: `${runtime} exec -i ${op.name} ${dockerShell}`,
+                label: `${runtime}:${op.name}`,
+            });
+        } else {
+            enterSteps.push({ cmd: op.cmd, label: op.cmd.slice(0, 30) });
+        }
     }
-    for (const e of opts.enter) enterSteps.push({ cmd: e, label: e.slice(0, 30) });
     if (enterSteps.length) config.enterPipeline = enterSteps;
     return { driver: "ssh", target: opts.host!, config };
 }
@@ -1089,6 +1106,7 @@ function printStreamResult(res: StreamResult): void {
         console.log(`[${f.seq} ${f.stream ?? "output"}] ${f.text}`);
     }
     if (res.error) console.error(`[filaxis] ${res.error}`);
+    for (const warning of res.warnings ?? []) console.error(`[filaxis] 警告: ${warning}`);
 }
 
 async function handleStreamCmd(sub: string | undefined, o: ReturnType<typeof parseOpts>): Promise<void> {
@@ -1096,8 +1114,7 @@ async function handleStreamCmd(sub: string | undefined, o: ReturnType<typeof par
     if ((sub === "peek" || sub === "close") && (o.positional.length !== 1 || !o.positional[0])) {
         throw new Error(`stream ${sub} 需要且只接受一个 window_id`);
     }
-    if (o.limit !== undefined && o.limit > 200) throw new Error("limit 须在 1–200 之间");
-    if (o.wait !== undefined && o.wait > 30_000) throw new Error("waitMs 须在 0–30000 之间");
+    // 上限由中层钳制并在结果的 warnings 里带回（打印到 stderr）
     if (o.wait && o.before !== undefined) throw new Error("waitMs 仅可用于 --after 增量续读");
     const middle = await requireDaemonMiddle(o);
     if (sub === "open") {

@@ -165,6 +165,8 @@ export interface ObserveStreamResult {
     last_delivered_seq?: number;
     gap?: boolean;
     timed_out?: boolean;
+    /** 入参被钳制时的提示（如 wait_ms 超上限按上限等待） */
+    warnings?: string[];
     exit_code?: number | null;
     error?: string;
 }
@@ -476,8 +478,8 @@ const observeStreamReadProperties = {
 };
 
 const observeStreamSharedProperties = {
-    limit: { type: "integer", minimum: 1, maximum: 200, description: "最多返回帧数，缺省 20" },
-    wait_ms: { type: "integer", minimum: 0, maximum: 30000, description: "等待新增帧的毫秒数（开窗模式等首屏帧；续读模式仅用于 since_seq）" },
+    limit: { type: "integer", minimum: 1, maximum: 200, description: "最多返回帧数，缺省 20（超过 200 按 200 读取，其余凭 last_delivered_seq 续读）" },
+    wait_ms: { type: "integer", minimum: 0, maximum: 30000, description: "等待新增帧的毫秒数（开窗模式等首屏帧；续读模式仅用于 since_seq。超过 30000 按 30000 等待，超时不会关窗）" },
 };
 
 const editFileCasProperties = {
@@ -941,6 +943,7 @@ function publicStream(r: StreamResult): ObserveStreamResult {
         ...(r.lastDeliveredSeq !== undefined ? { last_delivered_seq: r.lastDeliveredSeq } : {}),
         ...(r.gap ? { gap: true } : {}),
         ...(r.timedOut ? { timed_out: true } : {}),
+        ...(r.warnings?.length ? { warnings: r.warnings } : {}),
     };
 }
 
@@ -1238,9 +1241,10 @@ export function createAgentToolkit(stack: RuntimeStack, opts: AgentToolkitOption
                     if (stream !== undefined && stream !== "stdout" && stream !== "stderr" && stream !== "both") throw new Error("stream 无效");
                     if (name !== undefined && typeof name !== "string") throw new Error("name 需为字符串");
                     assertOptionalLayerName(layerName);
-                    if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > 200) throw new Error("limit 须在 1–200 之间");
-                    if (!Number.isSafeInteger(wait_ms) || (wait_ms as number) < 0 || (wait_ms as number) > 30000) {
-                        throw new Error("wait_ms 须在 0–30000 之间");
+                    // 上限由中层钳制并在 warnings 里带回（模型常凭记忆写出超限值，报错只会让它白跑一轮）
+                    if (!Number.isSafeInteger(limit) || (limit as number) < 1) throw new Error("limit 须为 ≥1 的整数");
+                    if (!Number.isSafeInteger(wait_ms) || (wait_ms as number) < 0) {
+                        throw new Error("wait_ms 须为非负整数");
                     }
                     const streamCwd = await commandCwd(layerName);
                     return publicStream(await ops.openStream({
@@ -1266,10 +1270,10 @@ export function createAgentToolkit(stack: RuntimeStack, opts: AgentToolkitOption
                         throw new Error("观察窗的游标和时长需要非负整数");
                     }
                 }
-                if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > 200) throw new Error("limit 须在 1–200 之间");
+                if (!Number.isSafeInteger(limit) || (limit as number) < 1) throw new Error("limit 须为 ≥1 的整数");
                 const waitMs = wait_ms as number;
-                if (waitMs > 30000 || (waitMs > 0 && since_seq === undefined)) {
-                    throw new Error("wait_ms 仅用于续读，且最大为 30000");
+                if (waitMs > 0 && since_seq === undefined) {
+                    throw new Error("wait_ms 仅用于 since_seq 增量续读（最大 30000，超出按 30000 等待）");
                 }
                 requireWindowId(window_id);
                 return publicStream(await ops.peekStream({

@@ -579,6 +579,9 @@ export function formatAuthFailureDiagnosis(input: AuthFailureDiagnosisInput): st
             if (absent.length) lines.push(`    （另有 ${absent.length} 个身份文件不存在：${absent.slice(0, 3).map((f) => f.path).join("、")}${absent.length > 3 ? " 等" : ""}）`);
             if (!present.length) {
                 lines.push("    ⚠ 没有任何在场的身份文件——这就是被拒的原因");
+                if (!isJump && !input.keyFile) {
+                    lines.push("    （若密钥配置在 ssh config 的 Host 别名下，写裸 IP 不会匹配该条目——请改用别名，或显式传 --key / 装入 ssh-agent）");
+                }
             }
             if (!input.userGiven && present.length) {
                 lines.push("    （未显式指定用户名——若上面的 user 不是期望的登录用户，就是被拒的原因之一）");
